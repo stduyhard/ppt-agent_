@@ -287,6 +287,7 @@ export interface ExportJob {
   file_path: string;
   created_at: string;
   updated_at: string;
+  agent_run_id?: string;
 }
 
 export interface ProjectMessage {
@@ -321,6 +322,11 @@ export interface ProjectEvent {
   agent_run_id: string | null;
   payload: Record<string, unknown>;
   created_at: string;
+}
+
+export interface ProjectEventHistory {
+  items: ProjectEvent[];
+  next_after: number;
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '/api/v1').replace(/\/$/, '');
@@ -554,6 +560,24 @@ export async function createExport(projectId: string): Promise<ExportJob> {
 
 export function getExportDownloadUrl(projectId: string, exportId: string): string {
   return buildUrl(`/projects/${projectId}/exports/${exportId}/download`);
+}
+
+export async function listProjectEvents(
+  projectId: string,
+  options: {
+    after?: number;
+    limit?: number;
+    agentRunId?: string;
+    eventType?: string;
+  } = {},
+): Promise<ProjectEventHistory> {
+  const query = new URLSearchParams({
+    after: String(options.after ?? 0),
+    limit: String(options.limit ?? 200),
+  });
+  if (options.agentRunId) query.set('agent_run_id', options.agentRunId);
+  if (options.eventType) query.set('event_type', options.eventType);
+  return request<ProjectEventHistory>(`/projects/${projectId}/events?${query}`);
 }
 
 export function connectProjectEventStream(

@@ -69,6 +69,24 @@ def create_message(
     )
 
 
+@router.get("/{project_id}/events")
+def list_events(
+    project_id: str,
+    after: int = Query(default=0, ge=0),
+    limit: int = Query(default=200, ge=1, le=1000),
+    agent_run_id: str | None = Query(default=None),
+    event_type: str | None = Query(default=None),
+    service: PptAgentService = Depends(get_service),
+) -> dict:
+    return service.list_project_events(
+        project_id,
+        after=after,
+        limit=limit,
+        agent_run_id=agent_run_id,
+        event_type=event_type,
+    )
+
+
 @router.get("/{project_id}/events/stream")
 async def stream_events(
     project_id: str,

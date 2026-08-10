@@ -115,15 +115,13 @@ npm install
 后端：
 
 ```powershell
-python -m venv .venv
-.venv\Scripts\python.exe -m pip install -e backend
+uv sync --project backend --extra dev
 ```
 
 ### 4. 启动后端
 
 ```powershell
-$env:PYTHONPATH="backend"
-.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv run --project backend uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
 ```
 
 后端默认接口前缀是 `/api/v1`，并会自动创建 `storage` 下的上传、背景和导出目录。

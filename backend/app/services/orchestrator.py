@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, UploadFile, status
+from openai import APITimeoutError
 from pptx.opc.package import Part
 from pptx.util import Emu
 from sqlalchemy import func, select
@@ -25,13 +26,14 @@ from app.models.entities import (
     OutlineVersion,
     PageBriefVersion,
     Project,
+    ProjectEvent,
     ProjectMessage,
     ProjectPage,
     RequirementForm,
     ResearchSession,
 )
 from app.services.background import dispatcher
-from app.services.events import append_event
+from app.services.events import append_event, serialize_event
 from app.services.generation import GenerationService
 from app.services.research import ResearchService
 
@@ -334,6 +336,30 @@ class PptAgentService:
     def list_projects(self, limit: int = 20) -> list[dict[str, Any]]:
         stmt = select(Project).order_by(Project.updated_at.desc()).limit(limit)
         return [self.serialize_project(item) for item in self.session.scalars(stmt)]
+
+    def list_project_events(
+        self,
+        project_id: str,
+        *,
+        after: int = 0,
+        limit: int = 200,
+        agent_run_id: str | None = None,
+        event_type: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_project(project_id)
+        stmt = select(ProjectEvent).where(
+            ProjectEvent.project_id == project_id,
+            ProjectEvent.stream_id > after,
+        )
+        if agent_run_id:
+            stmt = stmt.where(ProjectEvent.agent_run_id == agent_run_id)
+        if event_type:
+            stmt = stmt.where(ProjectEvent.event_type == event_type)
+        events = list(self.session.scalars(stmt.order_by(ProjectEvent.stream_id.asc()).limit(limit)))
+        return {
+            "items": [serialize_event(event) for event in events],
+            "next_after": events[-1].stream_id if events else after,
+        }
 
     def create_project(self, title: str | None, request_text: str) -> dict[str, Any]:
         project = Project(
@@ -826,17 +852,79 @@ class PptAgentService:
 
     def create_export(self, project_id: str, export_format: str) -> dict[str, Any]:
         project = self._require_project(project_id)
-        if export_format == "zip":
-            export_path = self._build_export_archive(project.id)
-        elif export_format == "pptx":
-            export_path = self._build_export_pptx(project)
-        else:
+        if export_format not in {"zip", "pptx"}:
             raise HTTPException(status_code=400, detail="当前仅支持 zip 或 pptx 导出")
-        export_job = ExportJob(project_id=project_id, export_format=export_format, status="completed", file_path=str(export_path))
-        self.session.add(export_job)
-        self.session.flush()
-        self.session.commit()
-        return self.serialize_export(export_job)
+
+        run = AgentRunRecorder(
+            service=self,
+            project=project,
+            stage="export",
+            scope_type="project",
+            target_page_id=None,
+            title=f"导出 {export_format.upper()}",
+            origin="api",
+        )
+        run.start()
+        run.set_router_decision(
+            self._build_system_decision(
+                scope_type="project",
+                target_stage="export",
+                target_page_id=None,
+                action_type=f"export_{export_format}",
+                reason="用户调用导出 API。",
+                execution_plan=[
+                    {
+                        "step_code": "E1",
+                        "step_name": f"构建 {export_format.upper()} 文件",
+                        "reason": "校验设计稿并把页面写入最终文件。",
+                    }
+                ],
+            )
+        )
+        step_name = f"构建 {export_format.upper()} 文件"
+        run.step_started("E1", step_name, "校验设计稿并把页面写入最终文件。")
+        try:
+            if export_format == "zip":
+                export_path, page_count = self._build_export_archive(project.id)
+            else:
+                export_path = self._build_export_pptx(project)
+                page_count = len(self._collect_exportable_designs(project.id))
+            export_job = ExportJob(
+                project_id=project_id,
+                export_format=export_format,
+                status="completed",
+                file_path=str(export_path),
+            )
+            self.session.add(export_job)
+            self.session.flush()
+            result = {
+                "export_id": export_job.id,
+                "export_format": export_format,
+                "status": "completed",
+                "page_count": page_count,
+                "file_size_bytes": export_path.stat().st_size,
+            }
+            run.data_updated(
+                {
+                    "entity": "export_job",
+                    "update_kind": "export_created",
+                    "changes": {
+                        "before": None,
+                        "after": result,
+                    },
+                }
+            )
+            run.step_completed("E1", step_name, result)
+            run.complete()
+        except Exception as exc:
+            self.session.rollback()
+            run.step_failed("E1", step_name, self._format_exception_message(exc))
+            run.complete("failed")
+            raise
+
+        response = self.serialize_export(export_job)
+        response["agent_run_id"] = run.agent_run_id
+        return response
 
     def get_export(self, project_id: str, export_id: str) -> dict[str, Any]:
         export = self.session.get(ExportJob, export_id)
@@ -1210,6 +1298,26 @@ class PptAgentService:
             "design": page.design_status == "stale",
         }
 
+    def _build_page_trace_snapshot(self, page: ProjectPage) -> dict[str, Any]:
+        draft = self._get_current_draft(page)
+        design = self._get_current_design(page)
+        return {
+            "search_status": page.search_status,
+            "summary_status": page.summary_status,
+            "draft_status": page.draft_status,
+            "design_status": page.design_status,
+            "search_query_count": len(page.page_search_queries_json or []),
+            "search_result_count": len(page.page_search_results_json or []),
+            "summary_length": len(page.page_summary_md or ""),
+            "citation_count": len(page.page_summary_citations_json or []),
+            "research_session_id": page.current_research_session_id,
+            "draft_version_id": page.current_draft_version_id,
+            "draft_svg_length": len(draft.draft_svg_markup) if draft else 0,
+            "design_version_id": page.current_design_version_id,
+            "design_svg_length": len(design.design_svg_markup) if design else 0,
+            "artifact_staleness": page.artifact_staleness_json or {},
+        }
+
     def _build_outline_snapshot(self, project_id: str) -> list[dict[str, Any]]:
         snapshot: list[dict[str, Any]] = []
         stmt = select(ProjectPage).where(ProjectPage.project_id == project_id).order_by(ProjectPage.sort_order.asc())
@@ -1273,7 +1381,7 @@ class PptAgentService:
             "outline_full_snapshot": self._build_outline_snapshot(page.project_id),
         }
 
-    def _build_export_archive(self, project_id: str) -> Path:
+    def _build_export_archive(self, project_id: str) -> tuple[Path, int]:
         pages = list(self.session.scalars(select(ProjectPage).where(ProjectPage.project_id == project_id).order_by(ProjectPage.sort_order.asc())))
         export_path = self.settings.export_path / f"{project_id}.zip"
         export_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1287,7 +1395,7 @@ class PptAgentService:
                 archive.writestr(filename, design.design_svg_markup)
                 manifest.append({"page_id": page.id, "page_code": page.page_code, "file": filename})
             archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-        return export_path
+        return export_path, len(manifest)
 
     def _build_export_pptx(self, project: Project) -> Path:
         exportables = self._collect_exportable_designs(project.id)
@@ -2414,6 +2522,7 @@ class PptAgentService:
         )
         result_snapshot: dict[str, Any] = {"page_id": page.id}
         step_name = action_type
+        before_snapshot = self._build_page_trace_snapshot(page)
         try:
             if action_type == "page_generate_search_queries":
                 step_name = "生成页面搜索词"
@@ -2425,6 +2534,10 @@ class PptAgentService:
                         "page_id": page.id,
                         "update_kind": "search_queries",
                         "query_count": len(page.page_search_queries_json),
+                        "changes": {
+                            "before": before_snapshot,
+                            "after": self._build_page_trace_snapshot(page),
+                        },
                     }
                 )
                 run.step_completed(action_type, step_name, {"query_count": len(page.page_search_queries_json)})
@@ -2438,6 +2551,17 @@ class PptAgentService:
                     replace_existing=replace_existing or action_type == "page_search_refresh",
                     run=run,
                 )
+                run.data_updated(
+                    {
+                        "entity": "page",
+                        "page_id": page.id,
+                        "update_kind": "search",
+                        "changes": {
+                            "before": before_snapshot,
+                            "after": self._build_page_trace_snapshot(page),
+                        },
+                    }
+                )
                 message = "当前页资料池已更新。系统没有自动生成 summary，你可以继续手动生成 summary。"
             elif action_type == "page_summary_generate":
                 step_name = "生成页面 summary"
@@ -2449,6 +2573,10 @@ class PptAgentService:
                         "page_id": page.id,
                         "update_kind": "summary",
                         "summary_length": result_snapshot.get("summary_length", 0),
+                        "changes": {
+                            "before": before_snapshot,
+                            "after": self._build_page_trace_snapshot(page),
+                        },
                     }
                 )
                 run.step_completed(action_type, step_name, result_snapshot)
@@ -2463,6 +2591,10 @@ class PptAgentService:
                         "page_id": page.id,
                         "update_kind": "draft",
                         "draft_version_id": result_snapshot.get("draft_version_id"),
+                        "changes": {
+                            "before": before_snapshot,
+                            "after": self._build_page_trace_snapshot(page),
+                        },
                     }
                 )
                 run.step_completed(action_type, step_name, result_snapshot)
@@ -2477,6 +2609,10 @@ class PptAgentService:
                         "page_id": page.id,
                         "update_kind": "design",
                         "design_version_id": result_snapshot.get("design_version_id"),
+                        "changes": {
+                            "before": before_snapshot,
+                            "after": self._build_page_trace_snapshot(page),
+                        },
                     }
                 )
                 run.step_completed(action_type, step_name, result_snapshot)
@@ -2487,6 +2623,17 @@ class PptAgentService:
             self._mark_page_stage_failed(page, action_type)
             self._update_artifact_staleness(page)
             self.session.commit()
+            run.data_updated(
+                {
+                    "entity": "page",
+                    "page_id": page.id,
+                    "update_kind": "action_failed",
+                    "changes": {
+                        "before": before_snapshot,
+                        "after": self._build_page_trace_snapshot(page),
+                    },
+                }
+            )
             self._finalize_run_failure(
                 run=run,
                 step_code=action_type,
@@ -2527,35 +2674,73 @@ class PptAgentService:
         pages = list(self.session.scalars(select(ProjectPage).where(ProjectPage.project_id == project.id).order_by(ProjectPage.sort_order.asc())))
         processed = 0
         skipped = 0
+        failed_pages: list[dict[str, str]] = []
+        first_timeout: APITimeoutError | None = None
         try:
             run.step_started(action_type, action_type, "按批量规则逐页执行。")
             for index, page in enumerate(pages, start=1):
+                before_snapshot = self._build_page_trace_snapshot(page)
+                page_processed = False
+                page_failed = False
                 if action_type == "project_batch_search":
                     if page.page_role != "content":
                         skipped += 1
                     else:
                         self._run_page_search(project=project, page=page, latest_instruction="", replace_existing=True)
                         processed += 1
+                        page_processed = True
                 elif action_type == "project_batch_summary":
                     if page.page_role != "content" or not page.page_corpus_digest_json.get("document_count"):
                         skipped += 1
                     else:
                         self._run_page_summary(project=project, page=page, latest_instruction="")
                         processed += 1
+                        page_processed = True
                 elif action_type == "project_batch_draft":
                     if page.page_role == "content" and not page.page_summary_md:
                         skipped += 1
                     else:
-                        self._run_page_draft(project=project, page=page, latest_instruction="")
-                        processed += 1
+                        try:
+                            self._run_page_draft(project=project, page=page, latest_instruction="")
+                        except APITimeoutError as exc:
+                            page.draft_status = "failed"
+                            page_failed = True
+                            failed_pages.append(
+                                {
+                                    "page_id": page.id,
+                                    "page_code": page.page_code,
+                                    "error_message": self._format_exception_message(exc),
+                                }
+                            )
+                            if first_timeout is None:
+                                first_timeout = exc
+                        else:
+                            processed += 1
+                            page_processed = True
                 elif action_type == "project_batch_design":
                     if not page.current_draft_version_id:
                         skipped += 1
                     else:
                         self._run_page_design(project=project, page=page)
                         processed += 1
+                        page_processed = True
                 else:
                     raise RuntimeError(f"不支持的批量动作: {action_type}")
+                if page_processed or page_failed:
+                    run.data_updated(
+                        {
+                            "entity": "page",
+                            "page_id": page.id,
+                            "update_kind": "action_failed" if page_failed else action_type,
+                            "changes": {
+                                "before": before_snapshot,
+                                "after": self._build_page_trace_snapshot(page),
+                            },
+                        }
+                    )
+                progress_result = {"processed": processed, "skipped": skipped}
+                if failed_pages:
+                    progress_result["failed"] = len(failed_pages)
                 run.step_progress(
                     action_type,
                     action_type,
@@ -2564,8 +2749,27 @@ class PptAgentService:
                         "total": len(pages),
                         "label": f"已扫描 {index}/{len(pages)} 页",
                     },
-                    result={"processed": processed, "skipped": skipped},
+                    result=progress_result,
                 )
+            if failed_pages and first_timeout is not None:
+                failed_page_codes = ", ".join(item["page_code"] for item in failed_pages)
+                self._finalize_run_failure(
+                    run=run,
+                    step_code=action_type,
+                    step_name=action_type,
+                    exc=first_timeout,
+                    content_md=(
+                        f"批量初稿部分完成：成功 {processed} 页，跳过 {skipped} 页，"
+                        f"超时失败 {len(failed_pages)} 页。失败页：{failed_page_codes}，可单独重试。"
+                    ),
+                    result_snapshot={
+                        "processed": processed,
+                        "skipped": skipped,
+                        "failed": len(failed_pages),
+                        "failed_pages": failed_pages,
+                    },
+                )
+                return
             run.step_completed(action_type, action_type, {"processed": processed, "skipped": skipped})
             run.set_recommendations(self._default_recommendations_for_action(action_type))
             self._persist_agent_message(

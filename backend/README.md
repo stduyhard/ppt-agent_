@@ -4,10 +4,11 @@
 
 项目当前直接复用仓库根目录的 `.env`。
 
-推荐命令：
+推荐命令（在仓库根目录执行）：
 
 ```bash
-PYTHONPATH=backend .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv sync --project backend --extra dev
+uv run --project backend uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
 ```
 
 默认接口前缀：

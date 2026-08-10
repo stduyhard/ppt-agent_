@@ -6,12 +6,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
-from openai import OpenAI
+import structlog
+from openai import InternalServerError, OpenAI
 
 from app.core.config import Settings, get_settings
 
 _CHAT_PATHS = {"/chat/completions", "chat/completions", "/v1/chat/completions"}
 _EMBEDDING_PATHS = {"/embeddings", "embeddings", "/v1/embeddings"}
+logger = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,7 @@ class _ModelConfig:
     model: str
     path: str
     timeout_seconds: int
+    dimensions: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -72,15 +75,27 @@ class _OpenAICompatibleClient:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts or not self.config.enabled:
             return []
+        request_body: dict[str, Any] = {"model": self.config.model, "input": texts}
+        if self.config.dimensions is not None:
+            request_body["dimensions"] = self.config.dimensions
         if self.config.path in _EMBEDDING_PATHS:
             client = self._get_sdk_client()
-            response = client.embeddings.create(model=self.config.model, input=texts, timeout=self.config.timeout_seconds)
+            try:
+                response = client.embeddings.create(
+                    **request_body,
+                    timeout=self.config.timeout_seconds,
+                )
+            except InternalServerError as exc:
+                if "llama-server process has terminated" not in str(exc):
+                    raise
+                logger.warning("embedding_backend_unavailable", model=self.config.model, error=str(exc))
+                return []
             return [list(item.embedding) for item in response.data]
 
         response = httpx.post(
             self._build_url(),
             headers=self._headers(),
-            json={"model": self.config.model, "input": texts},
+            json=request_body,
             timeout=self.config.timeout_seconds,
         )
         response.raise_for_status()
@@ -92,7 +107,6 @@ class _OpenAICompatibleClient:
             kwargs: dict[str, Any] = {
                 "api_key": self.config.api_key or "",
                 "timeout": self.config.timeout_seconds,
-                "max_retries": 0,
             }
             if self.config.base_url:
                 kwargs["base_url"] = self.config.base_url
@@ -140,6 +154,7 @@ class ModelGateway:
                 model=settings.embedding_model,
                 path=settings.embedding_path,
                 timeout_seconds=settings.embedding_timeout_seconds,
+                dimensions=settings.embedding_dimensions,
             )
         )
 
@@ -186,9 +201,18 @@ class ModelGateway:
 
     def _extract_wrapped_json(self, text: str) -> str | None:
         matched = re.search(r"\[(?P<tag>[A-Z_]+)\]\s*(?P<body>\{[\s\S]*\})\s*\[/\1\]", text)
-        if matched is None:
-            return None
-        return matched.group("body")
+        if matched is not None:
+            return matched.group("body")
+
+        decoder = json.JSONDecoder()
+        for opening_brace in reversed(list(re.finditer(r"\{", text))):
+            try:
+                value, end = decoder.raw_decode(text, opening_brace.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict) and not text[end:].strip():
+                return text[opening_brace.start() : end]
+        return None
 
     @property
     def has_context_model(self) -> bool:

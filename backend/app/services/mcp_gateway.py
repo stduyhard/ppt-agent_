@@ -88,11 +88,10 @@ class McpGateway:
         ]
 
     def _read_with_jina(self, url: str) -> ReadResult:
-        normalized = re.sub(r"^https?://", "", url, flags=re.IGNORECASE)
         headers: dict[str, str] = {}
         if self.settings.mcp_jina_auth_header:
             headers["Authorization"] = self.settings.mcp_jina_auth_header
-        response = httpx.get(f"https://r.jina.ai/http://{normalized}", headers=headers, timeout=30)
+        response = self._get_with_retry(f"https://r.jina.ai/{url}", headers=headers, timeout=30)
         response.raise_for_status()
         raw_markdown = response.text.strip()
         markdown = self._strip_jina_wrapper(raw_markdown)
@@ -129,7 +128,7 @@ class McpGateway:
         )
 
     def _read_with_fetch(self, url: str) -> ReadResult:
-        response = httpx.get(url, timeout=30, follow_redirects=True)
+        response = self._get_with_retry(url, timeout=30, follow_redirects=True)
         response.raise_for_status()
         content_type = (response.headers.get("content-type") or "").lower()
         if "text/markdown" not in content_type and "text/plain" not in content_type:
@@ -143,6 +142,15 @@ class McpGateway:
             provider="fetch",
             metadata={"source_url": url},
         )
+
+    def _get_with_retry(self, url: str, **kwargs: Any) -> httpx.Response:
+        for attempt in range(3):
+            try:
+                return httpx.get(url, **kwargs)
+            except httpx.TransportError:
+                if attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
 
     def _extract_markdown_title(self, url: str, markdown: str) -> str:
         for line in markdown.splitlines():

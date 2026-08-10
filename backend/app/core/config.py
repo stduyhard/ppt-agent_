@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     embedding_api_key: SecretStr | None = None
     embedding_model: str = "text-embedding-3-small"
     embedding_path: str = "/embeddings"
+    embedding_dimensions: int | None = Field(default=None, gt=0)
     embedding_timeout_seconds: int = 60
 
     mcp_bocha_url: str | None = None
@@ -59,7 +60,7 @@ class Settings(BaseSettings):
     run_jobs_inline: bool = False
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=Path(__file__).resolve().parents[3] / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,

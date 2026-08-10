@@ -26,6 +26,7 @@
 | `07-agent-orchestration.md` | 项目级与页级 Agent 编排、检索触发、重算路径 | 端到端流程、上下文边界、重跑规则 |
 | `08-backend-technical-roadmap.md` | 后端落地技术路线、运行时架构、任务队列、接口设计 | 编码基线、服务拆分、前后端对接约束 |
 | `09-mcp-test-deployment.md` | MCP 测试环境启动、持久化、回退策略 | 测试环境配置、MCP 服务运行方案、容灾顺序 |
+| `10-ppt-generation-api.md` | PPT 生成 HTTP API、状态机、事件回放与数据变化 | 联调协议、调用链、trace 事件 |
 
 ---
 
